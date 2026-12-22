@@ -1,0 +1,11 @@
+{
+  "name": "Botanical Warfare: Rise of the Undead",
+  "short_name": "Botanical Warfare",
+  "lang": "vi",
+  "start_url": "/",
+  "display": "standalone",
+  "orientation": "landscape",
+  "background_color": "#12291b",
+  "theme_color": "#173d28",
+  "icons": []
+}
