@@ -1,0 +1,10 @@
+{
+  "name": "botanical-warfare-solare",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Botanical Warfare: Rise of the Undead — server Node.js cho may chu Solare (data sever AI), database SQLite file.",
+  "main": "server.mjs",
+  "engines": { "node": ">=22.5" },
+  "scripts": { "start": "node server.mjs" }
+}
