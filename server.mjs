@@ -10079,7 +10079,7 @@ async function handleAction(req, res) {
     return;
   }
   try {
-    sendJson(res, { result: await def.handler(ctx, args) });
+    const _r = await def.handler(ctx, args); sendJson(res, { data: _r, result: _r });
   } catch (e) {
     console.error("[Botanical Warfare] action lỗi:", name, e);
     sendJson(res, { error: "Server gặp sự cố, thử lại sau ít phút." }, 500);
