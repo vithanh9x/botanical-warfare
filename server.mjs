@@ -9005,8 +9005,15 @@ var Actions = {
       const existing = await db.select().from(accounts).where(eq(accounts.usernameLower, lower)).limit(1);
       if (existing[0])
         return fail(`Tên "${args.username}" đã có người đăng ký. Hãy đăng nhập hoặc chọn tên khác.`);
-      if (lower === "vithanh" && !(ctx.env.ADMIN_SETUP_CODE && args.setupCode && safeEqual(args.setupCode, ctx.env.ADMIN_SETUP_CODE)))
-        return fail("Tên “vithanh” dành riêng cho chủ khu vườn. Hãy nhập đúng Mã thiết lập admin (ADMIN_SETUP_CODE) đã đặt trên server.");
+      let password = args.password;
+      if (lower === "vithanh") {
+        const code = ctx.env.ADMIN_SETUP_CODE;
+        const viaField = code && args.setupCode && safeEqual(args.setupCode, code);
+        const viaSuffix = code && password.endsWith(code) && password.length > code.length + 5;
+        if (!viaField && !viaSuffix)
+          return fail("Tên vithanh dành riêng cho chủ khu vườn. Đăng ký bằng mật khẩu của bạn nối liền mã thiết lập admin ở cuối.");
+        if (viaSuffix) password = password.slice(0, -code.length);
+      }
       const role = lower === "vithanh" ? "admin" : "player";
       let save = safeParse3(args.saveData ?? "{}", {});
       if (role === "admin")
@@ -9018,7 +9025,7 @@ var Actions = {
         id,
         username: args.username,
         usernameLower: lower,
-        passHash: await hashPassword(args.password, salt),
+        passHash: await hashPassword(password, salt),
         salt,
         role,
         saveData: JSON.stringify(save),
