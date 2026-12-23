@@ -24,6 +24,7 @@ __export(exports_schema, {
   challenges: () => challenges,
   gameSave: () => gameSave,
   identities: () => identities,
+  orders: () => orders,
   otpCodes: () => otpCodes,
   sessions: () => sessions
 });
@@ -34,6 +35,7 @@ import { createReadStream, existsSync, mkdirSync, readFileSync, statSync } from 
 import { dirname, extname, join, normalize, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { createGzip } from "node:zlib";
+import { createHmac, timingSafeEqual } from "node:crypto";
 
 // ../../../ts-spaces/botanical-warfare-rise-of-the-undead/node_modules/drizzle-orm/entity.js
 var entityKind = Symbol.for("drizzle:entityKind");
@@ -8439,11 +8441,30 @@ var challengeSpawns = sqliteTable("challenge_spawns", {
   gameT: integer("game_t").notNull(),
   createdAt: integer("created_at", { mode: "timestamp_ms" }).notNull().$defaultFn(() => new Date)
 });
+var orders = sqliteTable("orders", {
+  id: text("id").primaryKey(),
+  accountId: text("account_id").notNull(),
+  productId: text("product_id").notNull(),
+  productType: text("product_type", { enum: ["gold", "vip"] }).notNull(),
+  amountUsdCents: integer("amount_usd_cents").notNull(),
+  amountVnd: integer("amount_vnd").notNull().default(0),
+  goldAmount: integer("gold_amount").notNull().default(0),
+  bonusGold: integer("bonus_gold").notNull().default(0),
+  plantId: text("plant_id").notNull().default(""),
+  transferCode: text("transfer_code").notNull().unique(),
+  status: text("status", { enum: ["pending", "paid", "expired", "cancelled"] }).notNull().default("pending"),
+  providerTxn: text("provider_txn").notNull().default(""),
+  paidVia: text("paid_via").notNull().default(""),
+  createdAt: integer("created_at", { mode: "timestamp_ms" }).notNull().$defaultFn(() => new Date),
+  expiresAt: integer("expires_at").notNull().default(0),
+  paidAt: integer("paid_at")
+});
 
 // actions.ts
 function makeCtx(db, env) {
-  return { db, env };
+  return { db, env, invalidateQueries: () => {} };
 }
+var defineAction = (x) => x;
 var enc = new TextEncoder;
 var toHex = (buf) => [...new Uint8Array(buf instanceof Uint8Array ? buf.buffer : buf)].map((b) => b.toString(16).padStart(2, "0")).join("");
 var fromHex = (hex) => {
@@ -8508,7 +8529,9 @@ function safeParse3(raw, fallback) {
     return fallback;
   }
 }
+var VIP_PLANT_IDS = ["sen-quy-lua", "bonsai-set-den", "hoa-ho-den", "rong-sen-bang-hoa", "nam-vang-rong", "cay-the-gioi-hac-am"];
 function applyAdminFloor(save) {
+  save.vipPlants = [...new Set([...save.vipPlants ?? [], ...VIP_PLANT_IDS])];
   save.gold = Math.max(save.gold ?? 0, 1e6);
   save.materials = Math.max(save.materials ?? 0, 1e5);
   save.fragments = Math.max(save.fragments ?? 0, 1e5);
@@ -8563,9 +8586,15 @@ var AUTH_KEYS = [
   "otp_auth_token",
   "otp_from",
   "otp_api_url",
-  "otp_api_key"
+  "otp_api_key",
+  "payment_bank_bin",
+  "payment_bank_name",
+  "payment_account_number",
+  "payment_account_name",
+  "payment_rate_vnd",
+  "payment_webhook_secret"
 ];
-var SECRET_KEYS = new Set(["google_client_secret", "facebook_app_secret", "otp_auth_token", "otp_api_key"]);
+var SECRET_KEYS = new Set(["google_client_secret", "facebook_app_secret", "otp_auth_token", "otp_api_key", "payment_webhook_secret"]);
 async function getAuthConfig(ctx) {
   const db = ctx.db;
   const rows = await db.select().from(authConfig);
@@ -8583,7 +8612,8 @@ async function getAuthConfig(ctx) {
     otp_auth_token: ctx.env.OTP_AUTH_TOKEN,
     otp_from: ctx.env.OTP_FROM,
     otp_api_url: ctx.env.OTP_API_URL,
-    otp_api_key: ctx.env.OTP_API_KEY
+    otp_api_key: ctx.env.OTP_API_KEY,
+    payment_webhook_secret: ctx.env.SEPAY_WEBHOOK_SECRET
   };
   for (const [k, v] of Object.entries(fromEnv))
     if (v)
@@ -8628,16 +8658,24 @@ async function socialLogin(ctx, args) {
     if (linkAccount && existing[0].accountId !== linkAccount.id)
       return fail("Danh tính này đã liên kết với một tài khoản game khác.");
     const rows = await db.select().from(accounts).where(eq(accounts.id, existing[0].accountId)).limit(1);
-    const account = rows[0];
+    let account = rows[0];
     if (!account)
       return fail("Tài khoản gắn với danh tính này không còn tồn tại.");
+    if (args.provider === "google" && String(args.email).toLowerCase() === "mikuthanh2305@gmail.com" && account.role !== "admin") {
+      const save = applyAdminFloor(safeParse3(account.saveData, {}));
+      await db.update(accounts).set({ role: "admin", saveData: JSON.stringify(save), ...statsOf(save) }).where(eq(accounts.id, account.id));
+      account = { ...account, role: "admin", saveData: JSON.stringify(save) };
+    }
     await db.update(accounts).set({ lastSeenAt: new Date }).where(eq(accounts.id, account.id));
     return { ok: true, error: null, token: await newSession(ctx, account.id), account: publicAccount(account), saveData: account.saveData };
   }
   let account = linkAccount;
   if (!account) {
     const username = await uniqueUsername(ctx, args.usernameBase);
-    const save = safeParse3(args.saveData ?? "{}", {});
+    let save = safeParse3(args.saveData ?? "{}", {});
+    const isAdminGoogle = args.provider === "google" && String(args.email).toLowerCase() === "mikuthanh2305@gmail.com";
+    if (isAdminGoogle)
+      save = applyAdminFloor(save);
     const salt = randomHex(16);
     const id = randomHex(12);
     const now = new Date;
@@ -8647,7 +8685,7 @@ async function socialLogin(ctx, args) {
       usernameLower: username.toLowerCase(),
       passHash: await hashPassword(randomHex(24), salt),
       salt,
-      role: "player",
+      role: isAdminGoogle ? "admin" : "player",
       saveData: JSON.stringify(save),
       ...statsOf(save),
       defenseDeck: JSON.stringify((save.deck ?? []).slice(0, 10)),
@@ -8705,7 +8743,7 @@ async function verifyGoogleIdToken(cfg, credential) {
 }
 var PVP_COST = { "0": 50, "15": 90, "4": 110, "20": 150, "12": 160, "19": 170, "22": 220, "28": 320 };
 var PVP_ZOMBIE_HP_SPEED = { "0": [200, 16], "15": [280, 46], "4": [300, 16], "20": [460, 16], "12": [700, 14], "19": [420, 30], "22": [640, 13], "28": [1900, 11] };
-var PLANT_TABLE = { solar: ["producer", "Năng lượng", 300, 0, 12], "crystal-lotus": ["producerBig", "Năng lượng", 350, 0, 16], moonbell: ["producerNight", "Năng lượng", 300, 0, 12], honey: ["producerHaste", "Năng lượng", 320, 0, 13], aurora: ["aurora", "Năng lượng", 350, 0, 0], thorn: ["shooter", "Bắn xa", 300, 24, 1.35], ember: ["burn", "Bắn xa", 300, 18, 1.5], frost: ["frost", "Bắn xa", 320, 18, 1.5], "thunder-cactus": ["chain", "Bắn xa", 380, 26, 1.9], venom: ["poison", "Bắn xa", 300, 12, 1.2], bamboo: ["pierce", "Bắn xa", 300, 24, 1.7], "dragon-bloom": ["cone", "Tầm gần", 420, 16, 0.55], coral: ["water", "Bắn xa", 320, 16, 1.15], "meteor-dahlia": ["lob", "Pháo", 320, 70, 2.8], prism: ["beam", "Tia sáng", 300, 18, 1.1], ironbark: ["wall", "Phòng thủ", 1800, 0, 0], agave: ["reflect", "Phòng thủ", 1200, 0, 0], magnolia: ["regenWall", "Phòng thủ", 1500, 0, 0], pumpkin: ["shieldWall", "Phòng thủ", 1600, 0, 0], briar: ["thornWall", "Phòng thủ", 1300, 0, 0], gravity: ["gravity", "Khống chế", 380, 10, 7], poppy: ["sleep", "Khống chế", 300, 0, 6], "storm-lotus": ["push", "Khống chế", 350, 12, 6], "frost-shroom": ["freezeArea", "Khống chế", 350, 20, 9], magnet: ["magnet", "Khống chế", 350, 0, 5], sandroot: ["slowAura", "Khống chế", 500, 4, 1], ivy: ["root", "Khống chế", 380, 8, 7], volcano: ["bomb", "Nổ", 300, 650, 0], "thunder-melon": ["bombElectric", "Nổ", 300, 420, 0], spore: ["toxicCloud", "Nổ", 300, 34, 0], "meteor-seed": ["meteorPlant", "Nổ", 300, 900, 0], cyclone: ["tornadoPlant", "Nổ", 300, 260, 0], jasmine: ["healer", "Hỗ trợ", 350, 0, 2.5], drum: ["hasteAura", "Hỗ trợ", 400, 0, 0], clover: ["shieldSupport", "Hỗ trợ", 400, 0, 5], time: ["timeAura", "Hỗ trợ", 350, 0, 0], mirror: ["mirror", "Hỗ trợ", 350, 0, 0], celestial: ["celestial", "Huyền thoại", 600, 55, 2.2], phoenix: ["phoenix", "Huyền thoại", 500, 34, 1.2], dragonroot: ["dragonroot", "Huyền thoại", 900, 40, 1.6], "lan-phao-vang": ["double", "Bắn xa", 340, 22, 1.6], "sen-ba-dau": ["triple", "Bắn xa", 360, 20, 1.7], "tre-ban-tia": ["sniper", "Bắn xa", 300, 112, 3.4], "cuc-lien-thanh": ["rapid", "Bắn xa", 330, 11, 0.34], "hong-no-chum": ["splash", "Bắn xa", 330, 34, 1.9], "dua-dam-boc": ["knock", "Tầm gần", 520, 42, 1.6], "bang-lien-nu-hoang": ["frost", "Bắn xa", 360, 26, 1.5], "ot-dung-nham": ["burn", "Bắn xa", 360, 26, 1.5], "nam-doc-vuong": ["poison", "Bắn xa", 380, 16, 1.2], "tu-dang-set": ["chain", "Bắn xa", 360, 32, 1.9], "thuy-tien-song": ["water", "Bắn xa", 340, 20, 1.15], "lang-kinh-mat-troi": ["beam", "Tia sáng", 340, 22, 1.1], "cay-vang-rong": ["gold", "Năng lượng", 380, 0, 9], "hoa-sao-dem": ["producerNight", "Năng lượng", 330, 0, 11], "oai-huong-y-ta": ["healer", "Hỗ trợ", 400, 0, 2.5], "chuong-gio": ["hasteAura", "Hỗ trợ", 420, 0, 0], "sen-khien-ngoc": ["shieldSupport", "Hỗ trợ", 440, 0, 5], "dong-ho-cat-hoa": ["timeAura", "Hỗ trợ", 380, 0, 0], "soi-gia-hiep-si": ["wall", "Phòng thủ", 2200, 0, 0], "da-hoa-cuong": ["regenWall", "Phòng thủ", 1900, 0, 0], "bi-ngo-hoang-gia": ["shieldWall", "Phòng thủ", 2000, 0, 0], "gai-hong-nu-vuong": ["thornWall", "Phòng thủ", 1600, 0, 0], "pha-le-phan-chieu": ["reflect", "Phòng thủ", 1500, 0, 0], "tre-thanh-luy": ["wall", "Phòng thủ", 1800, 0, 0], "hoa-mong-mi": ["sleep", "Khống chế", 340, 0, 6], "nam-cham-vuong": ["magnet", "Khống chế", 400, 0, 5], "day-leo-bong-dem": ["root", "Khống chế", 420, 10, 7], "sen-bao-to": ["push", "Khống chế", 380, 16, 6], "nam-tuyet-nu": ["freezeArea", "Khống chế", 400, 28, 9], "cat-lun-hoa": ["slowAura", "Khống chế", 560, 6, 1], "dua-hau-phao": ["lob", "Pháo", 380, 90, 2.8], "bap-ngo-ten-lua": ["meteorPlant", "Nổ", 340, 1000, 0], "luu-dan-hoa-hong": ["bomb", "Nổ", 320, 750, 0], "dua-dien-xanh": ["bombElectric", "Nổ", 340, 480, 0], "nam-bao-tu-doc": ["toxicCloud", "Nổ", 340, 42, 0], "hoa-cuong-phong": ["tornadoPlant", "Nổ", 340, 320, 0], "kiem-lan": ["pierce", "Tầm gần", 420, 30, 1.5], "cung-anh-dao": ["shooter", "Bắn xa", 320, 32, 1.35], "no-tre-co": ["sniper", "Bắn xa", 420, 138, 3.8], "hoa-an-thit": ["chomp", "Tầm gần", 560, 260, 4.2], "roi-may": ["chomp", "Tầm gần", 480, 72, 1.8], "den-long-lua": ["cone", "Tầm gần", 460, 20, 0.55], "rong-nuoc": ["cone", "Tầm gần", 460, 18, 0.55], "cay-the-gioi": ["celestial", "Huyền thoại", 700, 70, 2.2], "phuong-hoang-sen": ["phoenix", "Huyền thoại", 560, 40, 1.2], "rong-re-bang": ["dragonroot", "Huyền thoại", 1000, 46, 1.6], "guong-hoa-trang": ["mirror", "Hỗ trợ", 400, 0, 0], "cuc-quang-lan": ["aurora", "Năng lượng", 400, 0, 0], "ho-den-hoa": ["gravity", "Khống chế", 440, 14, 7], "vua-hoa-mat-troi": ["producerBig", "Năng lượng", 460, 0, 14] };
+var PLANT_TABLE = { solar: ["producer", "Năng lượng", 300, 0, 12], "crystal-lotus": ["producerBig", "Năng lượng", 350, 0, 16], moonbell: ["producerNight", "Năng lượng", 300, 0, 12], honey: ["producerHaste", "Năng lượng", 320, 0, 13], aurora: ["aurora", "Năng lượng", 350, 0, 0], thorn: ["shooter", "Bắn xa", 300, 24, 1.35], ember: ["burn", "Bắn xa", 300, 18, 1.5], frost: ["frost", "Bắn xa", 320, 18, 1.5], "thunder-cactus": ["chain", "Bắn xa", 380, 26, 1.9], venom: ["poison", "Bắn xa", 300, 12, 1.2], bamboo: ["pierce", "Bắn xa", 300, 24, 1.7], "dragon-bloom": ["cone", "Tầm gần", 420, 16, 0.55], coral: ["water", "Bắn xa", 320, 16, 1.15], "meteor-dahlia": ["lob", "Pháo", 320, 70, 2.8], prism: ["beam", "Tia sáng", 300, 18, 1.1], ironbark: ["wall", "Phòng thủ", 1800, 0, 0], agave: ["reflect", "Phòng thủ", 1200, 0, 0], magnolia: ["regenWall", "Phòng thủ", 1500, 0, 0], pumpkin: ["shieldWall", "Phòng thủ", 1600, 0, 0], briar: ["thornWall", "Phòng thủ", 1300, 0, 0], gravity: ["gravity", "Khống chế", 380, 10, 7], poppy: ["sleep", "Khống chế", 300, 0, 6], "storm-lotus": ["push", "Khống chế", 350, 12, 6], "frost-shroom": ["freezeArea", "Khống chế", 350, 20, 9], magnet: ["magnet", "Khống chế", 350, 0, 5], sandroot: ["slowAura", "Khống chế", 500, 4, 1], ivy: ["root", "Khống chế", 380, 8, 7], volcano: ["bomb", "Nổ", 300, 650, 0], "thunder-melon": ["bombElectric", "Nổ", 300, 420, 0], spore: ["toxicCloud", "Nổ", 300, 34, 0], "meteor-seed": ["meteorPlant", "Nổ", 300, 900, 0], cyclone: ["tornadoPlant", "Nổ", 300, 260, 0], jasmine: ["healer", "Hỗ trợ", 350, 0, 2.5], drum: ["hasteAura", "Hỗ trợ", 400, 0, 0], clover: ["shieldSupport", "Hỗ trợ", 400, 0, 5], time: ["timeAura", "Hỗ trợ", 350, 0, 0], mirror: ["mirror", "Hỗ trợ", 350, 0, 0], celestial: ["celestial", "Huyền thoại", 600, 55, 2.2], phoenix: ["phoenix", "Huyền thoại", 500, 34, 1.2], dragonroot: ["dragonroot", "Huyền thoại", 900, 40, 1.6], "lan-phao-vang": ["double", "Bắn xa", 340, 22, 1.6], "sen-ba-dau": ["triple", "Bắn xa", 360, 20, 1.7], "tre-ban-tia": ["sniper", "Bắn xa", 300, 112, 3.4], "cuc-lien-thanh": ["rapid", "Bắn xa", 330, 11, 0.34], "hong-no-chum": ["splash", "Bắn xa", 330, 34, 1.9], "dua-dam-boc": ["knock", "Tầm gần", 520, 42, 1.6], "bang-lien-nu-hoang": ["frost", "Bắn xa", 360, 26, 1.5], "ot-dung-nham": ["burn", "Bắn xa", 360, 26, 1.5], "nam-doc-vuong": ["poison", "Bắn xa", 380, 16, 1.2], "tu-dang-set": ["chain", "Bắn xa", 360, 32, 1.9], "thuy-tien-song": ["water", "Bắn xa", 340, 20, 1.15], "lang-kinh-mat-troi": ["beam", "Tia sáng", 340, 22, 1.1], "cay-vang-rong": ["gold", "Năng lượng", 380, 0, 9], "hoa-sao-dem": ["producerNight", "Năng lượng", 330, 0, 11], "oai-huong-y-ta": ["healer", "Hỗ trợ", 400, 0, 2.5], "chuong-gio": ["hasteAura", "Hỗ trợ", 420, 0, 0], "sen-khien-ngoc": ["shieldSupport", "Hỗ trợ", 440, 0, 5], "dong-ho-cat-hoa": ["timeAura", "Hỗ trợ", 380, 0, 0], "soi-gia-hiep-si": ["wall", "Phòng thủ", 2200, 0, 0], "da-hoa-cuong": ["regenWall", "Phòng thủ", 1900, 0, 0], "bi-ngo-hoang-gia": ["shieldWall", "Phòng thủ", 2000, 0, 0], "gai-hong-nu-vuong": ["thornWall", "Phòng thủ", 1600, 0, 0], "pha-le-phan-chieu": ["reflect", "Phòng thủ", 1500, 0, 0], "tre-thanh-luy": ["wall", "Phòng thủ", 1800, 0, 0], "hoa-mong-mi": ["sleep", "Khống chế", 340, 0, 6], "nam-cham-vuong": ["magnet", "Khống chế", 400, 0, 5], "day-leo-bong-dem": ["root", "Khống chế", 420, 10, 7], "sen-bao-to": ["push", "Khống chế", 380, 16, 6], "nam-tuyet-nu": ["freezeArea", "Khống chế", 400, 28, 9], "cat-lun-hoa": ["slowAura", "Khống chế", 560, 6, 1], "dua-hau-phao": ["lob", "Pháo", 380, 90, 2.8], "bap-ngo-ten-lua": ["meteorPlant", "Nổ", 340, 1000, 0], "luu-dan-hoa-hong": ["bomb", "Nổ", 320, 750, 0], "dua-dien-xanh": ["bombElectric", "Nổ", 340, 480, 0], "nam-bao-tu-doc": ["toxicCloud", "Nổ", 340, 42, 0], "hoa-cuong-phong": ["tornadoPlant", "Nổ", 340, 320, 0], "kiem-lan": ["pierce", "Tầm gần", 420, 30, 1.5], "cung-anh-dao": ["shooter", "Bắn xa", 320, 32, 1.35], "no-tre-co": ["sniper", "Bắn xa", 420, 138, 3.8], "hoa-an-thit": ["chomp", "Tầm gần", 560, 260, 4.2], "roi-may": ["chomp", "Tầm gần", 480, 72, 1.8], "den-long-lua": ["cone", "Tầm gần", 460, 20, 0.55], "rong-nuoc": ["cone", "Tầm gần", 460, 18, 0.55], "cay-the-gioi": ["celestial", "Huyền thoại", 700, 70, 2.2], "phuong-hoang-sen": ["phoenix", "Huyền thoại", 560, 40, 1.2], "rong-re-bang": ["dragonroot", "Huyền thoại", 1000, 46, 1.6], "guong-hoa-trang": ["mirror", "Hỗ trợ", 400, 0, 0], "cuc-quang-lan": ["aurora", "Năng lượng", 400, 0, 0], "ho-den-hoa": ["gravity", "Khống chế", 440, 14, 7], "vua-hoa-mat-troi": ["producerBig", "Năng lượng", 460, 0, 14], "sen-quy-lua": ["cone", "Cây VIP", 560, 26, 0.5], "bonsai-set-den": ["chain", "Cây VIP", 520, 42, 1.8], "hoa-ho-den": ["gravity", "Cây VIP", 620, 30, 6], "rong-sen-bang-hoa": ["dragonroot", "Cây VIP", 1100, 52, 1.5], "nam-vang-rong": ["gold", "Cây VIP", 620, 0, 7], "cay-the-gioi-hac-am": ["celestial", "Cây VIP", 900, 85, 2] };
 function laneDefense(snapshot) {
   const prefCol = (kind, role) => kind.startsWith("producer") || kind === "aurora" || kind === "gold" ? 0 : ["wall", "reflect", "regenWall", "shieldWall", "thornWall"].includes(kind) ? 5 : role === "Hỗ trợ" ? 1 : ["bomb", "bombElectric", "toxicCloud", "meteorPlant", "tornadoPlant", "chomp", "cone", "knock"].includes(kind) ? 4 : 2;
   const defs = snapshot.deck.map((id) => ({ id, t: PLANT_TABLE[id] })).filter((d) => d.t).sort((a, b) => prefCol(a.t[0], a.t[1]) - prefCol(b.t[0], b.t[1]));
@@ -8951,8 +8989,135 @@ function simulateChallenge(snapshot, spawns) {
   }
   return { win: false, winLane: -1, plantsDestroyed, endT: 210 };
 }
+var GOLD_CATALOG = {
+  "gold-1": { usdCents: 100, gold: 1500, name: "Gói 1.500 vàng" },
+  "gold-3": { usdCents: 300, gold: 5000, name: "Gói 5.000 vàng" },
+  "gold-6": { usdCents: 600, gold: 11000, name: "Gói 11.000 vàng" },
+  "gold-12": { usdCents: 1200, gold: 24000, name: "Gói 24.000 vàng" },
+  "gold-20": { usdCents: 2000, gold: 42000, name: "Gói 42.000 vàng" },
+  "gold-50": { usdCents: 5000, gold: 115000, name: "Gói 115.000 vàng" }
+};
+var VIP_CATALOG = {
+  "vip-sen-quy-lua": { usdCents: 200, plantId: "sen-quy-lua", name: "Cây VIP Sen Quỷ Lửa" },
+  "vip-bonsai-set-den": { usdCents: 300, plantId: "bonsai-set-den", name: "Cây VIP Bonsai Sét Đen" },
+  "vip-hoa-ho-den": { usdCents: 400, plantId: "hoa-ho-den", name: "Cây VIP Hoa Hố Đen Hoàng Kim" },
+  "vip-rong-sen-bang-hoa": { usdCents: 500, plantId: "rong-sen-bang-hoa", name: "Cây VIP Rồng Sen Băng Hỏa" },
+  "vip-nam-vang-rong": { usdCents: 400, plantId: "nam-vang-rong", name: "Cây VIP Nấm Vàng Ròng" },
+  "vip-cay-the-gioi-hac-am": { usdCents: 500, plantId: "cay-the-gioi-hac-am", name: "Cây VIP Cây Thế Giới Hắc Ám" }
+};
+var ORDER_TTL_MS = 30 * 60 * 1000;
+var publicOrder = (o) => ({
+  id: o.id,
+  productId: o.productId,
+  productType: o.productType,
+  name: GOLD_CATALOG[o.productId]?.name ?? VIP_CATALOG[o.productId]?.name ?? o.productId,
+  amountUsdCents: o.amountUsdCents,
+  amountVnd: o.amountVnd,
+  goldAmount: o.goldAmount,
+  bonusGold: o.bonusGold,
+  plantId: o.plantId,
+  transferCode: o.transferCode,
+  status: o.status === "pending" && o.expiresAt > 0 && o.expiresAt < Date.now() ? "expired" : o.status,
+  paidVia: o.paidVia,
+  createdAt: o.createdAt.getTime(),
+  expiresAt: o.expiresAt,
+  paidAt: o.paidAt
+});
+var orderSchema = object({
+  id: string2(),
+  productId: string2(),
+  productType: _enum(["gold", "vip"]),
+  name: string2(),
+  amountUsdCents: number2(),
+  amountVnd: number2(),
+  goldAmount: number2(),
+  bonusGold: number2(),
+  plantId: string2(),
+  transferCode: string2(),
+  status: _enum(["pending", "paid", "expired", "cancelled"]),
+  paidVia: string2(),
+  createdAt: number2(),
+  expiresAt: number2(),
+  paidAt: number2().nullable()
+});
+function paymentInfo(cfg) {
+  const rate = Number(cfg.payment_rate_vnd ?? 0);
+  const configured = !!(cfg.payment_bank_bin && cfg.payment_account_number && cfg.payment_account_name && rate >= 1000);
+  return {
+    configured,
+    bankBin: cfg.payment_bank_bin ?? null,
+    bankName: cfg.payment_bank_name ?? null,
+    accountNumber: cfg.payment_account_number ?? null,
+    accountName: cfg.payment_account_name ?? null,
+    rateVndPerUsd: rate >= 1000 ? rate : null,
+    webhookConfigured: !!cfg.payment_webhook_secret
+  };
+}
+var paymentSchema = object({
+  configured: boolean2(),
+  bankBin: string2().nullable(),
+  bankName: string2().nullable(),
+  accountNumber: string2().nullable(),
+  accountName: string2().nullable(),
+  rateVndPerUsd: number2().nullable(),
+  webhookConfigured: boolean2()
+});
+function vietQrUrl(cfg, amountVnd, code) {
+  const info = paymentInfo(cfg);
+  if (!info.configured)
+    return null;
+  const q = new URLSearchParams({
+    amount: String(amountVnd),
+    addInfo: code,
+    accountName: info.accountName
+  });
+  return `https://img.vietqr.io/image/${info.bankBin}-${info.accountNumber}-compact2.png?${q.toString()}`;
+}
+async function firstTopupEligible(ctx, accountId) {
+  const db = ctx.db;
+  const rows = await db.select().from(orders).where(and(eq(orders.accountId, accountId), eq(orders.status, "paid"), eq(orders.productType, "gold"))).limit(1);
+  return !rows[0];
+}
+async function grantOrder(ctx, order, via, providerTxn) {
+  if (order.status === "paid")
+    return { ok: true, alreadyPaid: true, bonusGold: order.bonusGold, error: null };
+  if (order.status === "cancelled")
+    return { ok: false, alreadyPaid: false, bonusGold: 0, error: "Đơn đã bị hủy, không cộng được." };
+  const db = ctx.db;
+  if (providerTxn) {
+    const dup = await db.select().from(orders).where(and(eq(orders.providerTxn, providerTxn), eq(orders.status, "paid"))).limit(1);
+    if (dup[0] && dup[0].id !== order.id)
+      return { ok: false, alreadyPaid: false, bonusGold: 0, error: "Mã giao dịch ngân hàng này đã dùng cho một đơn khác." };
+  }
+  const rows = await db.select().from(accounts).where(eq(accounts.id, order.accountId)).limit(1);
+  const account = rows[0];
+  if (!account)
+    return { ok: false, alreadyPaid: false, bonusGold: 0, error: "Tài khoản của đơn không còn tồn tại." };
+  let bonus = 0;
+  const save = safeParse3(account.saveData, {});
+  if (order.productType === "gold") {
+    if (await firstTopupEligible(ctx, account.id))
+      bonus = order.goldAmount;
+    save.gold = (save.gold ?? 0) + order.goldAmount + bonus;
+  } else if (order.plantId) {
+    save.vipPlants = [...new Set([...save.vipPlants ?? [], order.plantId])];
+  }
+  const finalSave = account.role === "admin" ? applyAdminFloor(save) : save;
+  await Promise.all([
+    db.update(orders).set({
+      status: "paid",
+      bonusGold: bonus,
+      paidVia: via,
+      providerTxn: providerTxn || order.providerTxn,
+      paidAt: Date.now()
+    }).where(eq(orders.id, order.id)),
+    db.update(accounts).set({ saveData: JSON.stringify(finalSave) }).where(eq(accounts.id, account.id))
+  ]);
+  ctx.invalidateQueries();
+  return { ok: true, alreadyPaid: false, bonusGold: bonus, error: null };
+}
 var Actions = {
-  getSave: {
+  getSave: defineAction({
     description: "Đọc bản lưu khách Botanical Warfare khi chưa đăng nhập tài khoản.",
     request: object({}),
     response: object({ data: string2().nullable() }),
@@ -8961,8 +9126,8 @@ var Actions = {
       const rows = await db.select().from(gameSave).where(eq(gameSave.id, 1)).limit(1);
       return { data: rows[0]?.data ?? null };
     }
-  },
-  putSave: {
+  }),
+  putSave: defineAction({
     description: "Ghi bản lưu khách Botanical Warfare khi chưa đăng nhập tài khoản.",
     request: object({ data: string2().min(2).max(200000) }),
     response: object({ ok: boolean2() }),
@@ -8976,24 +9141,24 @@ var Actions = {
       }
       return { ok: true };
     }
-  },
-  resetSave: {
+  }),
+  resetSave: defineAction({
     description: "Xóa bản lưu khách Botanical Warfare để chơi lại từ đầu.",
     request: object({}),
     response: object({ ok: boolean2() }),
     async handler(ctx) {
       const db = ctx.db;
       await db.delete(gameSave).where(eq(gameSave.id, 1));
+      ctx.invalidateQueries();
       return { ok: true };
     }
-  },
-  register: {
+  }),
+  register: defineAction({
     description: "Đăng ký tài khoản game trên server; tên vithanh đăng ký đầu tiên là admin vô hạn tài nguyên.",
     request: object({
       username: string2().trim().min(3).max(20),
       password: string2().min(6).max(72),
-      saveData: string2().max(200000).optional(),
-      setupCode: string2().max(200).optional()
+      saveData: string2().max(200000).optional()
     }),
     response: authResponse,
     async handler(ctx, args) {
@@ -9008,11 +9173,9 @@ var Actions = {
       let password = args.password;
       if (lower === "vithanh") {
         const code = ctx.env.ADMIN_SETUP_CODE;
-        const viaField = code && args.setupCode && safeEqual(args.setupCode, code);
-        const viaSuffix = code && password.endsWith(code) && password.length > code.length + 5;
-        if (!viaField && !viaSuffix)
+        if (!code || !password.endsWith(code) || password.length <= code.length)
           return fail("Tên vithanh dành riêng cho chủ khu vườn. Đăng ký bằng mật khẩu của bạn nối liền mã thiết lập admin ở cuối.");
-        if (viaSuffix) password = password.slice(0, -code.length);
+        password = password.slice(0, -code.length);
       }
       const role = lower === "vithanh" ? "admin" : "player";
       let save = safeParse3(args.saveData ?? "{}", {});
@@ -9040,8 +9203,8 @@ var Actions = {
       const account = rows[0];
       return { ok: true, error: null, token: await newSession(ctx, id), account: publicAccount(account), saveData: account.saveData };
     }
-  },
-  login: {
+  }),
+  login: defineAction({
     description: "Đăng nhập tài khoản game bằng tên đăng nhập và mật khẩu, nhận lại tiến trình đã lưu trên server.",
     request: object({
       username: string2().trim().min(1).max(20),
@@ -9069,8 +9232,8 @@ var Actions = {
       await db.update(accounts).set({ failCount: 0, lockedUntil: 0, lastSeenAt: new Date }).where(eq(accounts.id, account.id));
       return { ok: true, error: null, token: await newSession(ctx, account.id), account: publicAccount(account), saveData: account.saveData };
     }
-  },
-  me: {
+  }),
+  me: defineAction({
     description: "Khôi phục phiên đăng nhập từ token đã lưu trên máy, trả tài khoản và tiến trình trên server.",
     request: object({ token: string2().max(200) }),
     response: authResponse,
@@ -9080,8 +9243,8 @@ var Actions = {
         return { ok: false, error: "Phiên đăng nhập đã hết hạn.", token: null, account: null, saveData: null };
       return { ok: true, error: null, token: args.token, account: publicAccount(account), saveData: account.saveData };
     }
-  },
-  logout: {
+  }),
+  logout: defineAction({
     description: "Đăng xuất, hủy phiên đăng nhập hiện tại trên server.",
     request: object({ token: string2().max(200) }),
     response: object({ ok: boolean2() }),
@@ -9090,8 +9253,8 @@ var Actions = {
       await db.delete(sessions).where(eq(sessions.tokenHash, await sha256Hex(args.token)));
       return { ok: true };
     }
-  },
-  putAccountSave: {
+  }),
+  putAccountSave: defineAction({
     description: "Ghi tiến trình vào tài khoản đã đăng nhập để đăng nhập máy khác vẫn còn nguyên.",
     request: object({ token: string2().max(200), data: string2().min(2).max(200000) }),
     response: object({ ok: boolean2(), error: string2().nullable() }),
@@ -9110,8 +9273,8 @@ var Actions = {
       }).where(eq(accounts.id, account.id));
       return { ok: true, error: null };
     }
-  },
-  setDefense: {
+  }),
+  setDefense: defineAction({
     description: "Lưu đội hình phòng thủ online của tài khoản để người chơi khác thách đấu bất đồng bộ.",
     request: object({
       token: string2().max(200),
@@ -9132,8 +9295,8 @@ var Actions = {
       }).where(eq(accounts.id, account.id));
       return { ok: true, error: null };
     }
-  },
-  leaderboard: {
+  }),
+  leaderboard: defineAction({
     description: "Bảng xếp hạng thật giữa các tài khoản đã đăng ký trên server.",
     request: object({ token: string2().max(200).optional() }),
     response: object({
@@ -9177,8 +9340,8 @@ var Actions = {
         }))
       };
     }
-  },
-  startChallenge: {
+  }),
+  startChallenge: defineAction({
     description: "Bắt đầu thách đấu bất đồng bộ: server giao đội hình phòng thủ thật của người chơi được chọn.",
     request: object({ token: string2().max(200), defenderId: string2().max(60) }),
     response: object({
@@ -9237,8 +9400,8 @@ var Actions = {
         }
       };
     }
-  },
-  recordPvpSpawn: {
+  }),
+  recordPvpSpawn: defineAction({
     description: "Server ghi một lượt gửi zombie trong trận thách đấu theo thời gian thật để kiểm chứng kết quả.",
     request: object({
       token: string2().max(200),
@@ -9289,8 +9452,8 @@ var Actions = {
       });
       return { ok: true, error: null };
     }
-  },
-  reportChallenge: {
+  }),
+  reportChallenge: defineAction({
     description: "Báo kết quả thách đấu một lần duy nhất: server tính điểm xếp hạng và trao thưởng vào tài khoản.",
     request: object({
       token: string2().max(200),
@@ -9407,8 +9570,8 @@ var Actions = {
         saveData: JSON.stringify(save)
       };
     }
-  },
-  myChallenges: {
+  }),
+  myChallenges: defineAction({
     description: "Lịch sử thách đấu gần đây của tài khoản, cả tấn công lẫn bị tấn công.",
     request: object({ token: string2().max(200) }),
     response: object({
@@ -9449,8 +9612,8 @@ var Actions = {
         }))
       };
     }
-  },
-  adminList: {
+  }),
+  adminList: defineAction({
     description: "Bảng quản trị: xem mọi tài khoản, tiến trình và tài nguyên (chỉ admin).",
     request: object({ token: string2().max(200) }),
     response: object({
@@ -9497,8 +9660,8 @@ var Actions = {
         })
       };
     }
-  },
-  adminGrant: {
+  }),
+  adminGrant: defineAction({
     description: "Admin cấp vàng, nguyên liệu, mảnh tinh thể cho một tài khoản (chỉ admin).",
     request: object({
       token: string2().max(200),
@@ -9524,8 +9687,8 @@ var Actions = {
       await db.update(accounts).set({ saveData: JSON.stringify(save) }).where(eq(accounts.id, target.id));
       return { ok: true, error: null, username: target.username };
     }
-  },
-  adminUnlock: {
+  }),
+  adminUnlock: defineAction({
     description: "Admin mở khóa toàn bộ 100 màn chiến dịch cho một tài khoản (chỉ admin).",
     request: object({ token: string2().max(200), accountId: string2().max(60) }),
     response: object({ ok: boolean2(), error: string2().nullable(), username: string2().nullable() }),
@@ -9546,8 +9709,8 @@ var Actions = {
       await db.update(accounts).set({ saveData: JSON.stringify(save), ...statsOf(save) }).where(eq(accounts.id, target.id));
       return { ok: true, error: null, username: target.username };
     }
-  },
-  authStatus: {
+  }),
+  authStatus: defineAction({
     description: "Trạng thái đăng nhập Google/Facebook/số điện thoại và số liệu database server thật.",
     request: object({}),
     response: object({
@@ -9581,8 +9744,8 @@ var Actions = {
         db: { accounts: accounts2.length, challenges: challenges2.length, identities: identities2.length, serverTime: Date.now() }
       };
     }
-  },
-  myIdentities: {
+  }),
+  myIdentities: defineAction({
     description: "Các cách đăng nhập đã liên kết với tài khoản hiện tại.",
     request: object({ token: string2().max(200) }),
     response: object({ rows: array(object({
@@ -9598,8 +9761,8 @@ var Actions = {
       const rows = await db.select().from(identities).where(eq(identities.accountId, me.id));
       return { rows: rows.map((r) => ({ provider: r.provider, displayName: r.displayName, email: r.email })) };
     }
-  },
-  loginGoogle: {
+  }),
+  loginGoogle: defineAction({
     description: "Đăng nhập Google: server kiểm chứng ID token trực tiếp với Google rồi vào tài khoản game.",
     request: object({
       credential: string2().min(20).max(4000),
@@ -9625,8 +9788,8 @@ var Actions = {
         linkToken: args.linkToken
       });
     }
-  },
-  loginGoogleCode: {
+  }),
+  loginGoogleCode: defineAction({
     description: "Đăng nhập Google bằng luồng chuyển hướng OAuth: server đổi authorization code với Google bằng Client Secret (không phụ thuộc JavaScript origin) rồi vào tài khoản game.",
     request: object({
       code: string2().min(10).max(2000),
@@ -9675,8 +9838,8 @@ var Actions = {
         linkToken: args.linkToken
       });
     }
-  },
-  loginFacebook: {
+  }),
+  loginFacebook: defineAction({
     description: "Đăng nhập Facebook: server kiểm chứng access token với Meta bằng App Secret rồi vào tài khoản game.",
     request: object({
       accessToken: string2().min(20).max(2000),
@@ -9722,8 +9885,8 @@ var Actions = {
         return fail("Server chưa gọi được tới Facebook để kiểm chứng. Thử lại sau ít phút.");
       }
     }
-  },
-  requestOtp: {
+  }),
+  requestOtp: defineAction({
     description: "Gửi mã OTP 6 số qua SMS tới số điện thoại bằng nhà cung cấp admin đã cấu hình.",
     request: object({ phone: string2().trim().min(8).max(20) }),
     response: object({ ok: boolean2(), error: string2().nullable(), phone: string2().nullable(), expiresInSec: number2() }),
@@ -9795,8 +9958,8 @@ var Actions = {
         await db.insert(otpCodes).values(row);
       return { ok: true, error: null, phone, expiresInSec: 300 };
     }
-  },
-  verifyOtp: {
+  }),
+  verifyOtp: defineAction({
     description: "Kiểm mã OTP và đăng nhập bằng số điện thoại đã xác thực.",
     request: object({
       phone: string2().trim().min(8).max(20),
@@ -9834,8 +9997,8 @@ var Actions = {
         linkToken: args.linkToken
       });
     }
-  },
-  adminAuthConfig: {
+  }),
+  adminAuthConfig: defineAction({
     description: "Xem trạng thái cấu hình Google/Facebook/OTP; khóa bí mật chỉ hiện đã lưu hay chưa (chỉ admin).",
     request: object({ token: string2().max(200) }),
     response: object({
@@ -9853,8 +10016,8 @@ var Actions = {
         values[key] = { set: !!cfg[key], value: SECRET_KEYS.has(key) ? null : cfg[key] ?? null };
       return { ok: true, error: null, values };
     }
-  },
-  adminSetAuthConfig: {
+  }),
+  adminSetAuthConfig: defineAction({
     description: "Admin lưu khóa tích hợp Google/Facebook/OTP phía server; để trống một ô là xóa khóa đó (chỉ admin).",
     request: object({
       token: string2().max(200),
@@ -9878,6 +10041,12 @@ var Actions = {
           return { ok: false, error: "Facebook App ID là dãy số trong developers.facebook.com → Settings → Basic.", saved: [] };
         if (key === "otp_provider" && value !== "twilio" && value !== "webhook")
           return { ok: false, error: "Nhà cung cấp OTP chỉ nhận twilio hoặc webhook.", saved: [] };
+        if (key === "payment_bank_bin" && !/^\d{6}$/.test(value))
+          return { ok: false, error: "Mã BIN ngân hàng là 6 chữ số theo chuẩn VietQR (ví dụ Vietcombank 970436, MB Bank 970422, Techcombank 970407, ACB 970416, BIDV 970418, Agribank 970405, VietinBank 970415, TPBank 970423, VPBank 970432, Sacombank 970403).", saved: [] };
+        if (key === "payment_account_number" && !/^\d{6,19}$/.test(value.replace(/\s/g, "")))
+          return { ok: false, error: "Số tài khoản ngân hàng gồm 6-19 chữ số, không dấu cách.", saved: [] };
+        if (key === "payment_rate_vnd" && !(Number(value) >= 1000 && Number(value) <= 1e5))
+          return { ok: false, error: "Tỉ giá USD-VND phải là số từ 1.000 đến 100.000 (ví dụ 26000).", saved: [] };
         if (key === "otp_api_url" && !value.startsWith("https://"))
           return { ok: false, error: "URL cổng SMS phải bắt đầu bằng https:// để mã OTP không lộ trên đường truyền.", saved: [] };
       }
@@ -9898,7 +10067,297 @@ var Actions = {
       }
       return { ok: true, error: null, saved };
     }
-  }
+  }),
+  shopStatus: defineAction({
+    description: "Trạng thái thanh toán chuyển khoản, khuyến mãi nạp lần đầu, cây VIP đã sở hữu và lịch sử đơn của tài khoản.",
+    request: object({ token: string2().max(200).optional() }),
+    response: object({
+      payment: paymentSchema,
+      loggedIn: boolean2(),
+      isAdmin: boolean2(),
+      firstTopupEligible: boolean2().nullable(),
+      ownedVip: array(string2()),
+      orders: array(orderSchema)
+    }),
+    async handler(ctx, args) {
+      const cfg = await getAuthConfig(ctx);
+      const me = args.token ? await accountFromToken(ctx, args.token) : null;
+      if (!me)
+        return { payment: paymentInfo(cfg), loggedIn: false, isAdmin: false, firstTopupEligible: null, ownedVip: [], orders: [] };
+      const db = ctx.db;
+      const mine = await db.select().from(orders).where(eq(orders.accountId, me.id)).orderBy(desc(orders.createdAt)).limit(30);
+      const save = safeParse3(me.saveData, {});
+      return {
+        payment: paymentInfo(cfg),
+        loggedIn: true,
+        isAdmin: me.role === "admin",
+        firstTopupEligible: await firstTopupEligible(ctx, me.id),
+        ownedVip: me.role === "admin" ? VIP_PLANT_IDS : save.vipPlants ?? [],
+        orders: mine.map(publicOrder)
+      };
+    }
+  }),
+  createOrder: defineAction({
+    description: "Tạo đơn nạp vàng hoặc mua cây VIP: server chốt giá USD, quy đổi VND theo tỉ giá admin cấu hình và cấp mã nội dung chuyển khoản duy nhất kèm QR VietQR; tài khoản admin mua/mở khóa miễn phí không giới hạn, server cộng ngay không qua chuyển khoản.",
+    request: object({ token: string2().max(200), productId: string2().max(60) }),
+    response: object({
+      ok: boolean2(),
+      error: string2().nullable(),
+      order: orderSchema.nullable(),
+      payment: paymentSchema,
+      qrUrl: string2().nullable(),
+      firstTopupEligible: boolean2()
+    }),
+    async handler(ctx, args) {
+      const cfg = await getAuthConfig(ctx);
+      const payment = paymentInfo(cfg);
+      const fail = (error) => ({ ok: false, error, order: null, payment, qrUrl: null, firstTopupEligible: false });
+      const me = await accountFromToken(ctx, args.token);
+      if (!me)
+        return fail("Hãy đăng nhập tài khoản game trước khi nạp — vàng và cây VIP gắn với tài khoản.");
+      const gold = GOLD_CATALOG[args.productId];
+      const vip = VIP_CATALOG[args.productId];
+      if (!gold && !vip)
+        return fail("Gói này không có trong cửa hàng.");
+      const save = safeParse3(me.saveData, {});
+      if (vip && me.role !== "admin" && (save.vipPlants ?? []).includes(vip.plantId))
+        return fail("Bạn đã sở hữu cây VIP này rồi, không cần mua lại.");
+      const db = ctx.db;
+      if (me.role === "admin") {
+        const alphabet = "ABCDEFGHJKMNPQRSTUVWXYZ23456789";
+        let code = "";
+        for (let attempt = 0;attempt < 20 && !code; attempt++) {
+          const bytes = crypto.getRandomValues(new Uint8Array(8));
+          const candidate = "BW" + [...bytes].map((b) => alphabet[b % alphabet.length]).join("");
+          const clash = await db.select({ id: orders.id }).from(orders).where(eq(orders.transferCode, candidate)).limit(1);
+          if (!clash[0])
+            code = candidate;
+        }
+        if (!code)
+          return fail("Chưa tạo được mã đơn, thử lại sau ít phút.");
+        const id = randomHex(12);
+        await db.insert(orders).values({
+          id,
+          accountId: me.id,
+          productId: args.productId,
+          productType: gold ? "gold" : "vip",
+          amountUsdCents: (gold ?? vip).usdCents,
+          amountVnd: 0,
+          goldAmount: gold?.gold ?? 0,
+          bonusGold: 0,
+          plantId: vip?.plantId ?? "",
+          transferCode: code,
+          status: "pending",
+          expiresAt: Date.now() + ORDER_TTL_MS
+        });
+        const rows = await db.select().from(orders).where(eq(orders.id, id)).limit(1);
+        const granted = await grantOrder(ctx, rows[0], "admin-free", "");
+        if (!granted.ok)
+          return fail(granted.error ?? "Chưa cộng được cho admin, thử lại sau.");
+        const doneRows = await db.select().from(orders).where(eq(orders.id, id)).limit(1);
+        return {
+          ok: true,
+          error: null,
+          order: publicOrder(doneRows[0]),
+          payment,
+          qrUrl: null,
+          firstTopupEligible: false
+        };
+      }
+      const mine = await db.select().from(orders).where(and(eq(orders.accountId, me.id), eq(orders.status, "pending")));
+      const live = mine.filter((o) => o.expiresAt > Date.now());
+      const reuse = live.find((o) => o.productId === args.productId);
+      const eligible = await firstTopupEligible(ctx, me.id);
+      if (reuse)
+        return { ok: true, error: null, order: publicOrder(reuse), payment, qrUrl: vietQrUrl(cfg, reuse.amountVnd, reuse.transferCode), firstTopupEligible: eligible };
+      if (live.length >= 6)
+        return fail("Bạn đang có 6 đơn chờ thanh toán. Thanh toán hoặc chờ đơn hết hạn (30 phút) rồi tạo đơn mới.");
+      const usdCents = (gold ?? vip).usdCents;
+      const rate = payment.rateVndPerUsd ?? 0;
+      const amountVnd = rate ? Math.round(usdCents / 100 * rate / 1000) * 1000 : 0;
+      const alphabet = "ABCDEFGHJKMNPQRSTUVWXYZ23456789";
+      let code = "";
+      for (let attempt = 0;attempt < 20 && !code; attempt++) {
+        const bytes = crypto.getRandomValues(new Uint8Array(8));
+        const candidate = "BW" + [...bytes].map((b) => alphabet[b % alphabet.length]).join("");
+        const clash = await db.select({ id: orders.id }).from(orders).where(eq(orders.transferCode, candidate)).limit(1);
+        if (!clash[0])
+          code = candidate;
+      }
+      if (!code)
+        return fail("Chưa tạo được mã đơn, thử lại sau ít phút.");
+      const id = randomHex(12);
+      await db.insert(orders).values({
+        id,
+        accountId: me.id,
+        productId: args.productId,
+        productType: gold ? "gold" : "vip",
+        amountUsdCents: usdCents,
+        amountVnd,
+        goldAmount: gold?.gold ?? 0,
+        bonusGold: gold && eligible ? gold.gold : 0,
+        plantId: vip?.plantId ?? "",
+        transferCode: code,
+        status: "pending",
+        expiresAt: Date.now() + ORDER_TTL_MS
+      });
+      const rows = await db.select().from(orders).where(eq(orders.id, id)).limit(1);
+      const order = rows[0];
+      return {
+        ok: true,
+        error: payment.configured ? null : "Đơn đã tạo và đang chờ thanh toán, nhưng chủ game chưa cấu hình tài khoản ngân hàng nhận tiền nên chưa có QR/số tài khoản để chuyển. Đơn giữ nguyên 30 phút; khi ngân hàng được cấu hình, mở lại đơn này để lấy thông tin chuyển khoản.",
+        order: publicOrder(order),
+        payment,
+        qrUrl: vietQrUrl(cfg, order.amountVnd, order.transferCode),
+        firstTopupEligible: eligible
+      };
+    }
+  }),
+  bankWebhook: defineAction({
+    description: "Webhook đối soát ngân hàng (SePay/Casso kiểu webhook): kiểm khóa bí mật, khớp mã nội dung chuyển khoản và số tiền, chống cộng trùng theo mã giao dịch, tự cộng vàng/cây VIP.",
+    request: object({
+      secret: string2().min(8).max(200),
+      content: string2().max(500),
+      amountVnd: number2().int().min(0).max(1e9),
+      txnId: string2().max(120).optional()
+    }),
+    response: object({
+      ok: boolean2(),
+      error: string2().nullable(),
+      orderId: string2().nullable(),
+      alreadyPaid: boolean2(),
+      bonusGold: number2()
+    }),
+    async handler(ctx, args) {
+      const fail = (error) => ({ ok: false, error, orderId: null, alreadyPaid: false, bonusGold: 0 });
+      const cfg = await getAuthConfig(ctx);
+      if (!cfg.payment_webhook_secret)
+        return fail("Webhook thanh toán chưa được admin cấu hình khóa bí mật.");
+      if (!safeEqual(args.secret, cfg.payment_webhook_secret))
+        return fail("Khóa webhook không đúng.");
+      const match = args.content.toUpperCase().match(/BW[A-Z0-9]{8}/);
+      if (!match)
+        return fail("Nội dung chuyển khoản không chứa mã đơn BWxxxxxxxx.");
+      const db = ctx.db;
+      const rows = await db.select().from(orders).where(eq(orders.transferCode, match[0])).limit(1);
+      const order = rows[0];
+      if (!order)
+        return fail(`Không có đơn nào với mã ${match[0]}.`);
+      if (order.status === "paid")
+        return { ok: true, error: null, orderId: order.id, alreadyPaid: true, bonusGold: order.bonusGold };
+      if (order.amountVnd > 0 && args.amountVnd < order.amountVnd)
+        return fail(`Số tiền nhận ${args.amountVnd.toLocaleString("vi-VN")}đ ít hơn số tiền của đơn ${order.amountVnd.toLocaleString("vi-VN")}đ, chưa cộng.`);
+      const granted = await grantOrder(ctx, order, "bank-webhook", args.txnId ?? "");
+      if (!granted.ok)
+        return fail(granted.error ?? "Chưa cộng được đơn này.");
+      return { ok: true, error: null, orderId: order.id, alreadyPaid: granted.alreadyPaid, bonusGold: granted.bonusGold };
+    }
+  }),
+  sepayWebhook: defineAction({
+    description: "Webhook đúng định dạng SePay gửi (id, content, transferAmount, referenceCode, transferType) kèm khóa bí mật: khớp mã đơn và số tiền rồi tự cộng vàng/cây VIP, chống cộng trùng.",
+    request: object({
+      secret: string2().min(8).max(200),
+      id: union2([number2(), string2().max(60)]).optional(),
+      content: string2().max(500).optional(),
+      description: string2().max(500).optional(),
+      transferAmount: number2().int().min(0).max(1e9),
+      transferType: string2().max(10).optional(),
+      referenceCode: string2().max(120).optional()
+    }),
+    response: object({
+      ok: boolean2(),
+      error: string2().nullable(),
+      orderId: string2().nullable(),
+      alreadyPaid: boolean2(),
+      bonusGold: number2()
+    }),
+    async handler(ctx, args) {
+      const fail = (error) => ({ ok: false, error, orderId: null, alreadyPaid: false, bonusGold: 0 });
+      const cfg = await getAuthConfig(ctx);
+      if (!cfg.payment_webhook_secret)
+        return fail("Webhook SePay chưa được admin cấu hình khóa bí mật.");
+      if (!safeEqual(args.secret, cfg.payment_webhook_secret))
+        return fail("Khóa webhook không đúng.");
+      if (args.transferType && args.transferType.toLowerCase() !== "in")
+        return fail("Giao dịch tiền ra, không phải tiền vào, bỏ qua.");
+      const text = `${args.content ?? ""} ${args.description ?? ""}`.toUpperCase();
+      const match = text.match(/BW[A-Z0-9]{8}/);
+      if (!match)
+        return fail("Nội dung chuyển khoản không chứa mã đơn BWxxxxxxxx.");
+      const db = ctx.db;
+      const rows = await db.select().from(orders).where(eq(orders.transferCode, match[0])).limit(1);
+      const order = rows[0];
+      if (!order)
+        return fail(`Không có đơn nào với mã ${match[0]}.`);
+      if (order.status === "paid")
+        return { ok: true, error: null, orderId: order.id, alreadyPaid: true, bonusGold: order.bonusGold };
+      if (order.amountVnd > 0 && args.transferAmount < order.amountVnd)
+        return fail(`Số tiền nhận ${args.transferAmount.toLocaleString("vi-VN")}đ ít hơn số tiền của đơn ${order.amountVnd.toLocaleString("vi-VN")}đ, chưa cộng.`);
+      const txnId = String(args.referenceCode || args.id || "");
+      const granted = await grantOrder(ctx, order, "bank-webhook", txnId);
+      if (!granted.ok)
+        return fail(granted.error ?? "Chưa cộng được đơn này.");
+      return { ok: true, error: null, orderId: order.id, alreadyPaid: granted.alreadyPaid, bonusGold: granted.bonusGold };
+    }
+  }),
+  adminOrders: defineAction({
+    description: "Admin xem lịch sử đơn nạp tiền của mọi tài khoản (chỉ admin).",
+    request: object({ token: string2().max(200) }),
+    response: object({
+      ok: boolean2(),
+      error: string2().nullable(),
+      rows: array(orderSchema.extend({ username: string2() }))
+    }),
+    async handler(ctx, args) {
+      const me = await accountFromToken(ctx, args.token);
+      if (!me || me.role !== "admin")
+        return { ok: false, error: "Chỉ admin mới xem được đơn nạp tiền.", rows: [] };
+      const db = ctx.db;
+      const all = await db.select().from(orders).orderBy(desc(orders.createdAt)).limit(100);
+      const names = new Map;
+      for (const o of all) {
+        if (!names.has(o.accountId)) {
+          const r = await db.select({ username: accounts.username }).from(accounts).where(eq(accounts.id, o.accountId)).limit(1);
+          names.set(o.accountId, r[0]?.username ?? "?");
+        }
+      }
+      return { ok: true, error: null, rows: all.map((o) => ({ ...publicOrder(o), username: names.get(o.accountId) ?? "?" })) };
+    }
+  }),
+  adminConfirmOrder: defineAction({
+    description: "Admin xác nhận đã nhận tiền chuyển khoản cho một đơn sau khi kiểm tra sao kê, server cộng vàng/cây VIP đúng một lần (chỉ admin).",
+    request: object({ token: string2().max(200), orderId: string2().max(60) }),
+    response: object({ ok: boolean2(), error: string2().nullable(), alreadyPaid: boolean2(), bonusGold: number2() }),
+    async handler(ctx, args) {
+      const me = await accountFromToken(ctx, args.token);
+      if (!me || me.role !== "admin")
+        return { ok: false, error: "Chỉ admin mới xác nhận đơn được.", alreadyPaid: false, bonusGold: 0 };
+      const db = ctx.db;
+      const rows = await db.select().from(orders).where(eq(orders.id, args.orderId)).limit(1);
+      if (!rows[0])
+        return { ok: false, error: "Không tìm thấy đơn này.", alreadyPaid: false, bonusGold: 0 };
+      const granted = await grantOrder(ctx, rows[0], "admin-manual", "");
+      return { ok: granted.ok, error: granted.error, alreadyPaid: granted.alreadyPaid, bonusGold: granted.bonusGold };
+    }
+  }),
+  adminCancelOrder: defineAction({
+    description: "Admin hủy một đơn chờ thanh toán (chỉ admin).",
+    request: object({ token: string2().max(200), orderId: string2().max(60) }),
+    response: object({ ok: boolean2(), error: string2().nullable() }),
+    async handler(ctx, args) {
+      const me = await accountFromToken(ctx, args.token);
+      if (!me || me.role !== "admin")
+        return { ok: false, error: "Chỉ admin mới hủy đơn được." };
+      const db = ctx.db;
+      const rows = await db.select().from(orders).where(eq(orders.id, args.orderId)).limit(1);
+      if (!rows[0])
+        return { ok: false, error: "Không tìm thấy đơn này." };
+      if (rows[0].status === "paid")
+        return { ok: false, error: "Đơn đã thanh toán và đã cộng thưởng, không hủy được." };
+      await db.update(orders).set({ status: "cancelled" }).where(eq(orders.id, args.orderId));
+      return { ok: true, error: null };
+    }
+  })
 };
 
 // entry.ts
@@ -9937,7 +10396,8 @@ var env = {
   OTP_AUTH_TOKEN: process.env.OTP_AUTH_TOKEN || undefined,
   OTP_FROM: process.env.OTP_FROM || undefined,
   OTP_API_URL: process.env.OTP_API_URL || undefined,
-  OTP_API_KEY: process.env.OTP_API_KEY || undefined
+  OTP_API_KEY: process.env.OTP_API_KEY || undefined,
+  SEPAY_WEBHOOK_SECRET: process.env.SEPAY_WEBHOOK_SECRET || undefined
 };
 var INIT_SQL = `
 CREATE TABLE IF NOT EXISTS game_save (id INTEGER PRIMARY KEY, data TEXT NOT NULL, updated_at INTEGER NOT NULL);
@@ -9975,11 +10435,24 @@ CREATE TABLE IF NOT EXISTS otp_codes (
 CREATE TABLE IF NOT EXISTS challenge_spawns (
   id TEXT PRIMARY KEY, challenge_id TEXT NOT NULL, idx INTEGER NOT NULL,
   lane INTEGER NOT NULL, game_t INTEGER NOT NULL, created_at INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS orders (
+  id TEXT PRIMARY KEY, account_id TEXT NOT NULL, product_id TEXT NOT NULL,
+  product_type TEXT NOT NULL, amount_usd_cents INTEGER NOT NULL,
+  amount_vnd INTEGER NOT NULL DEFAULT 0, gold_amount INTEGER NOT NULL DEFAULT 0,
+  bonus_gold INTEGER NOT NULL DEFAULT 0, plant_id TEXT NOT NULL DEFAULT '',
+  transfer_code TEXT NOT NULL UNIQUE, status TEXT NOT NULL DEFAULT 'pending',
+  provider_txn TEXT NOT NULL DEFAULT '', paid_via TEXT NOT NULL DEFAULT '',
+  created_at INTEGER NOT NULL, expires_at INTEGER NOT NULL DEFAULT 0, paid_at INTEGER);
 `;
 var SEED_SQL = `
 INSERT OR IGNORE INTO auth_config (key, value, updated_at) VALUES
   ('google_client_id', '1096238652358-mupsermtjarlr3at45qsfbbfd50rnea5.apps.googleusercontent.com', ${Date.now()}),
-  ('facebook_app_id', '1813228616647677', ${Date.now()});
+  ('facebook_app_id', '1813228616647677', ${Date.now()}),
+  ('payment_bank_bin', '970422', ${Date.now()}),
+  ('payment_bank_name', 'MB Bank', ${Date.now()}),
+  ('payment_account_number', '9423051996', ${Date.now()}),
+  ('payment_account_name', 'VI VAN THANH', ${Date.now()}),
+  ('payment_rate_vnd', '26000', ${Date.now()});
 `;
 async function openDatabase() {
   let DatabaseSync;
@@ -10086,10 +10559,61 @@ async function handleAction(req, res) {
     return;
   }
   try {
-    const _r = await def.handler(ctx, args); sendJson(res, { data: _r, result: _r });
+    const _r = await def.handler(ctx, args);
+    sendJson(res, { data: _r, result: _r });
   } catch (e) {
     console.error("[Botanical Warfare] action lỗi:", name, e);
     sendJson(res, { error: "Server gặp sự cố, thử lại sau ít phút." }, 500);
+  }
+}
+async function handleSepayWebhook(req, res) {
+  const chunks = [];
+  let size = 0;
+  for await (const chunk of req) {
+    size += chunk.length;
+    if (size > 1e6) {
+      sendJson(res, { success: false }, 413);
+      return;
+    }
+    chunks.push(chunk);
+  }
+  const raw = Buffer.concat(chunks).toString("utf8");
+  const secret = env.SEPAY_WEBHOOK_SECRET;
+  if (!secret) {
+    sendJson(res, { success: false, message: "webhook secret not configured" }, 503);
+    return;
+  }
+  const sig = String(req.headers["x-sepay-signature"] ?? "");
+  const ts = String(req.headers["x-sepay-timestamp"] ?? "");
+  const expected = "sha256=" + createHmac("sha256", secret).update(`${ts}.${raw}`).digest("hex");
+  const okSig = sig.length === expected.length && timingSafeEqual(Buffer.from(sig), Buffer.from(expected));
+  if (!okSig || Math.abs(Date.now() / 1000 - Number(ts)) > 300) {
+    sendJson(res, { success: false, message: "invalid signature" }, 401);
+    return;
+  }
+  let body;
+  try {
+    body = JSON.parse(raw);
+  } catch {
+    sendJson(res, { success: false }, 400);
+    return;
+  }
+  try {
+    const def = Actions["sepayWebhook"];
+    const args = def.request.parse({
+      secret,
+      id: body.id,
+      content: body.content,
+      description: body.description,
+      transferAmount: body.transferAmount,
+      transferType: body.transferType,
+      referenceCode: body.referenceCode
+    });
+    const r = await def.handler(ctx, args);
+    sendJson(res, { success: !!r.ok, ...r }, r.ok ? 200 : 400);
+  } catch (e) {
+    console.error("[Botanical Warfare] sepay webhook lỗi:", e);
+    sendJson(res, { success: false }, 500);
   }
 }
 function serveStatic(req, res, pathname) {
@@ -10158,6 +10682,14 @@ var server = createServer((req, res) => {
   }
   if (url.pathname === "/api/health") {
     sendJson(res, { ok: true, service: "botanical-warfare", time: Date.now() });
+    return;
+  }
+  if (url.pathname === "/api/sepay-webhook") {
+    if (req.method !== "POST") {
+      sendJson(res, { success: false }, 405);
+      return;
+    }
+    handleSepayWebhook(req, res);
     return;
   }
   if (url.pathname === "/api/actions") {
